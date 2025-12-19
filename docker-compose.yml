@@ -1,0 +1,98 @@
+version: "3.9"
+
+services:
+  postgres-primary:
+    image: postgres
+    container_name: postgres-primary
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: primary_db
+    ports:
+      - "5440:5432"
+    volumes:
+      - primary_data:/var/lib/postgresql/data
+      - ./scripts/primary/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/primary/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    command: >
+      postgres
+      -c listen_addresses=*
+      -c wal_level=replica
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c hba_file=/etc/postgresql/pg_hba.conf
+    networks:
+      - pg-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d testdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+
+  replica-init:
+    image: postgres
+    container_name: replica-init
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: replica_password
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    networks:
+      - pg-net
+    command: >
+      bash -c "
+      set -e;
+
+      echo '=== Replica init starting ===';
+
+      if [ -f /var/lib/postgresql/data/standby.signal ]; then
+        echo 'Replica already initialized';
+        exit 0;
+      fi
+
+      rm -rf /var/lib/postgresql/data/*;
+
+      echo 'Waiting for primary...';
+      until pg_isready -h postgres-primary -p 5432 -U postgres; do
+        sleep 2;
+      done
+
+      echo 'Running base backup...';
+      pg_basebackup -h postgres-primary -p 5432 -U repuser -D /var/lib/postgresql/data -Fp -Xs -P -R -v;
+
+      echo 'Replica base backup complete';
+      "
+    restart: "no"
+
+
+  postgres-replica:
+    image: postgres
+    container_name: postgres-replica
+    depends_on:
+      replica-init:
+        condition: service_completed_successfully
+    ports:
+      - "5441:5432"
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    networks:
+      - pg-net
+    command: postgres
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  primary_data:
+  replica_data:
+
+networks:
+  pg-net:
+    driver: bridge
